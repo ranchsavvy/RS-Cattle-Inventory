@@ -5534,6 +5534,12 @@ const SF_REASONS = ['cull', 'open', 'dry', 'other'];
 const SF_KIND_LABEL = { breeding: 'Breeding females', bulls: 'Bulls', growing: 'Calves / growing' };
 const SF_MOVE_LABEL = { sale: 'Sale', purchase: 'Purchase', transfer: 'Class transfer', out_div: 'Transfer out of division', in_div: 'Transfer in from division' };
 const SF_QTY_LABEL = { fixed: 'Fixed head', auto: 'Auto (breeding stats)', pk: 'Pregnant & kept', remaining: 'All remaining' };
+// Cow age groups for valuation. Age = age at calving in the plan year (calving year − birth year),
+// so a heifer born in 2025 that calves in May 2027 is 2 = a bred heifer.
+const SF_AGE_GROUPS = [['bh', 'Bred heifer', 0, 2], ['a34', '3–4 yr', 3, 4], ['a56', '5–6 yr', 5, 6], ['a78', '7–8 yr', 7, 8], ['a9', '9+ yr', 9, 99]];
+const sfAgeGroup = (age) => (SF_AGE_GROUPS.find(g => age >= g[2] && age <= g[3]) || [null])[0];
+// Year the plan's breeding rows calve in (calving month index into the plan year)
+const sfAgeRefYear = (startMonth, calvingMonth) => Number(sfAddMonths(startMonth || '2026-12', Number.isFinite(+calvingMonth) ? +calvingMonth : 5).slice(0, 4));
 const sfNum = (v) => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
 const sfHas = (v) => v !== '' && v !== null && v !== undefined && isFinite(parseFloat(v));
 const sfMi = (v) => { const n = parseInt(v, 10); return isFinite(n) ? Math.min(11, Math.max(0, n)) : 0; };
@@ -5663,6 +5669,43 @@ function computeStockFlow(data) {
     }
   });
 
+  // ── Age valuation: split a breeding row's open and close head into age groups and value each at its own $/hd ──
+  const ap = data.agePrices || {};
+  const priceOf = (g, side) => side === 'close' && sfHas(ap[g]?.close) ? sfNum(ap[g].close) : sfHas(ap[g]?.open) ? sfNum(ap[g].open) : null;
+  const usePrices = SF_AGE_GROUPS.some(([g]) => priceOf(g, 'open') !== null);
+  const groupsFromYears = (years, refYear, scale) => {
+    const out = Object.fromEntries(SF_AGE_GROUPS.map(([g]) => [g, 0])); out.unknown = 0;
+    Object.entries(years || {}).forEach(([y, n]) => { const g = y === 'unknown' ? null : sfAgeGroup(refYear - Number(y)); out[g || 'unknown'] += n * scale; });
+    return out;
+  };
+  const sfAgeValue = (c, r) => {
+    if (c.kind !== 'breeding') return;
+    const years = c.birthYears, rsTotal = years ? Object.values(years).reduce((s, n) => s + n, 0) : 0;
+    const ref = sfAgeRefYear(data.startMonth, c.calvingMonth);
+    // open: RS birth-year mix scaled to the plan's opening head
+    r.ageOpen = rsTotal ? groupsFromYears(years, ref, r.open / rsTotal) : null;
+    // close: everyone a year older; own cattle shrink in proportion to what leaves; transfers in carry their source's mix
+    if (r.ageOpen) {
+      const inbound = moves.filter(m => m.type === 'transfer' && m.toClassId === c.id && m.qty > 0);
+      const inQty = inbound.reduce((s, m) => s + m.qty, 0) + r.purchases + r.inDiv;
+      const own = Math.max(0, r.close - inQty), ownScale = rsTotal ? own / rsTotal : 0;
+      const close = groupsFromYears(years, ref + 1, ownScale);
+      inbound.forEach(m => {
+        const src = byId[m.classId], sy = src?.birthYears, st = sy ? Object.values(sy).reduce((s, n) => s + n, 0) : 0;
+        if (st) { const add = groupsFromYears(sy, sfAgeRefYear(data.startMonth, src.calvingMonth) + 1, m.qty / st); Object.keys(add).forEach(k => { close[k] += add[k]; }); }
+        else close[src?.kind === 'breeding' ? 'bh' : 'unknown'] += m.qty;   // bred heifers moving up arrive as bred heifers
+      });
+      close.unknown += r.purchases + r.inDiv;
+      r.ageClose = close;
+    } else r.ageClose = null;
+    if (!r.ageOpen || !usePrices) return;
+    const rowOpen = sfNum(c.value), rowClose = sfHas(c.closeValue) ? sfNum(c.closeValue) : sfNum(c.value);
+    const val = (grp, side, fallback) => SF_AGE_GROUPS.reduce((s, [g]) => s + grp[g] * (priceOf(g, side) ?? fallback), 0) + grp.unknown * fallback;
+    r.openValue = val(r.ageOpen, 'open', rowOpen);
+    r.closeValue = val(r.ageClose, 'close', rowClose);
+    r.ageValued = true;
+  };
+
   // ── 5. Deaths (spread evenly over the months the class has cattle unless a month is set) and close ──
   classes.forEach(c => {
     const r = R[c.id];
@@ -5683,6 +5726,7 @@ function computeStockFlow(data) {
     const dv = D(divOf(c)), sh = sfShare(c);
     r.openValue = r.open * sfNum(c.value);
     r.closeValue = r.close * (sfHas(c.closeValue) ? sfNum(c.closeValue) : sfNum(c.value));
+    sfAgeValue(c, r);
     dv.openValue += r.openValue; dv.closeValue += r.closeValue;
     dv.my.openValue += r.openValue * sh; dv.my.closeValue += r.closeValue * sh;
     dv.auMonths += r.auMonths.reduce((s, x) => s + x, 0);
@@ -5990,7 +6034,7 @@ function PlanningPage({ toast }) {
         {tab === 'flow' && <SfFlow plan={view} res={res} />}
         {tab === 'monthly' && <SfMonthly plan={view} res={res} />}
         {tab === 'cash' && <SfCash plan={view} res={res} />}
-        {tab === 'econ' && <SfEcon plan={view} res={res} />}
+        {tab === 'econ' && <SfEcon plan={view} res={res} upd={upd} toast={toast} />}
         {tab === 'actual' && <SfActual plan={view} res={res} upd={upd} herds={herds} toast={toast} />}
       </>}
 
@@ -6018,6 +6062,7 @@ function SfNewPlanModal({ plans, current, currentRes, herds, onCreate, onClose, 
     else if (source === 'blank') data = { oppRate: 10, divisions: ['Cow/Calf', 'Stocker'], classes: [], moves: [], ledger: [] };
     else if (source === 'roll') {
       data = JSON.parse(JSON.stringify(current.data)); delete data.original;
+      data.classes.forEach(c => { delete c.birthYears; delete c.agesPulledAt; delete c.ageSources; });   // a new year needs a fresh age pull
       data.classes.forEach(c => { c.open = Math.round(currentRes.classes[c.id]?.close || 0); if (sfHas(c.closeValue)) c.value = c.closeValue; });
     } else {
       // From RS herds: one class per herd with cattle. Opening = head on the plan's first day; cattle entered in RS
@@ -6452,9 +6497,56 @@ function SfCash({ plan, res }) {
 }
 
 // ── ECONOMICS: valuation, trading account and gross margin per division ──
-function SfEcon({ plan, res }) {
+// Pull each breeding row's cows from RS (as of the plan's first day) and count them by birth year.
+// Birth year = date of birth; failing that, the VID's first digit (last digit of birth year; tags starting with 5 don't follow it).
+const sfVidBirthYear = (vid, refYear) => {
+  const t = String(vid || '').replace(/^[*G]+/i, '');
+  if (!/^\d/.test(t) || t[0] === '5') return null;
+  const dgt = Number(t[0]), base = refYear - 2;            // youngest possible cow: a bred heifer, 2 at calving
+  return base - (((base - dgt) % 10) + 10) % 10;
+};
+async function sfPullAges(data, useVid) {
+  const start = sfMonthList(data.startMonth)[0].key + '-01';
+  const rows = data.classes.filter(c => c.include !== false && c.kind === 'breeding' && (c.herdIds || []).length);
+  const herdIds = [...new Set(rows.flatMap(c => c.herdIds.map(String)))];
+  if (!herdIds.length) return { rows: 0 };
+  const { data: an, error } = await chunkedIn(herdIds, ch => supabase.from('animals').select('id, vid, herd_id, sex, status, status_date, created_at, date_of_birth').in('herd_id', ch).limit(10000));
+  if (error) throw new Error(error.message);
+  const out = {};
+  rows.forEach(c => { out[c.id] = { years: {}, src: { dob: 0, vid: 0, unknown: 0 } }; });
+  (an || []).forEach(a => {
+    const created = (a.created_at || '').slice(0, 10), sd = a.status_date || '';
+    if (!(created < start && (a.status === 'active' || (sd && sd >= start)))) return;      // on hand the first day of the plan
+    const c = data.classes.find(k => k.include !== false && (k.herdIds || []).map(String).includes(String(a.herd_id)) && (!(k.sexes || []).length || k.sexes.includes(a.sex)));
+    if (!c || !out[c.id]) return;
+    const o = out[c.id], ref = sfAgeRefYear(data.startMonth, c.calvingMonth);
+    let y = a.date_of_birth ? Number(String(a.date_of_birth).slice(0, 4)) : null, how = 'dob';
+    if (!y && useVid) { y = sfVidBirthYear(a.vid, ref); how = 'vid'; }
+    if (!y) { o.years.unknown = (o.years.unknown || 0) + 1; o.src.unknown++; return; }
+    o.years[y] = (o.years[y] || 0) + 1; o.src[how]++;
+  });
+  return { rows: rows.length, out };
+}
+
+function SfEcon({ plan, res, upd, toast }) {
   const d = plan.data;
   const [mine, setMine] = useState(false);
+  const [pulling, setPulling] = useState(false);
+  const [open, setOpen] = useState(true);
+  const breeders = d.classes.filter(c => c.kind === 'breeding');
+  const pulled = breeders.filter(c => c.birthYears);
+  const ap = d.agePrices || {};
+  const setPrice = (g, side, v) => upd(x => { x.agePrices = x.agePrices || {}; x.agePrices[g] = { ...(x.agePrices[g] || {}), [side]: v }; });
+  const pull = async () => {
+    setPulling(true);
+    try {
+      const { rows, out } = await sfPullAges(d, d.ageUseVid !== false);
+      if (!rows) { toast('No breeding rows are linked to RS herds — set Herd and Kind on Setup first', 'error'); setPulling(false); return; }
+      upd(x => x.classes.forEach(c => { if (out[c.id]) { c.birthYears = out[c.id].years; c.ageSources = out[c.id].src; c.agesPulledAt = todayLocal(); } }));
+      toast(`Ages pulled for ${rows} breeding row(s) — save to keep them`, 'success');
+    } catch (e) { toast('Error reading RS: ' + e.message, 'error'); }
+    setPulling(false);
+  };
   const divs = Object.values(res.divisions).filter(dv => d.classes.some(c => c.division === dv.name) || dv.costs || dv.otherIncome);
   const L = ({ label, v, bold, sign }) => <tr className={bold ? 'sub' : ''}><td>{sign ? <span className="sf-calc" style={{ display: 'inline-block', width: '16px' }}>{sign}</span> : null}{label}</td><td className="n">{sf$(v)}</td></tr>;
   return (
@@ -6463,6 +6555,21 @@ function SfEcon({ plan, res }) {
         <select className="filter-select" value={mine ? 'my' : 'all'} onChange={e => setMine(e.target.value === 'my')}><option value="all">100% ownership</option><option value="my">My share (class share %)</option></select>
         <span className="sf-note" style={{ margin: 0 }}>{mine ? 'Values, sales, purchases and transfers are taken at each class\'s share %. Direct costs stay at 100% — you carry the expenses on share cattle.' : 'Every head at full value, regardless of who owns it.'}</span>
       </div>
+      {breeders.length > 0 && <div className="detail-card" style={{ marginBottom: '18px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div className="sf-h" style={{ margin: 0, cursor: 'pointer' }} onClick={() => setOpen(!open)}>{open ? '▾' : '▸'} Cow value by age</div>
+          <span className="sf-note" style={{ margin: 0 }}>{pulled.length ? `Ages from RS for ${pulled.length} of ${breeders.length} breeding row(s), pulled ${formatDate(pulled[0].agesPulledAt)}` : 'Ages not pulled yet'}</span>
+          <label style={{ marginLeft: 'auto', fontSize: '14px', cursor: 'pointer' }}><input type="checkbox" checked={d.ageUseVid !== false} onChange={e => upd(x => { x.ageUseVid = e.target.checked; })} /> Use VID first digit when date of birth is blank</label>
+          <button className="btn btn-secondary" disabled={pulling} onClick={pull}>{pulling ? 'Reading RS…' : pulled.length ? 'Re-pull ages from RS' : 'Pull ages from RS'}</button>
+        </div>
+        {open && <>
+          <div className="table-wrap" style={{ marginTop: '12px', maxWidth: '760px' }}><table className="sf-table"><thead><tr><th>$/hd by age</th>{SF_AGE_GROUPS.map(([g, l]) => <th key={g} style={{ textAlign: 'right' }}>{l}</th>)}</tr></thead><tbody>
+            {[['open', 'Year open'], ['close', 'Year close']].map(([side, l]) => <tr key={side}><td>{l}</td>{SF_AGE_GROUPS.map(([g]) => <td key={g} className="n"><SfNum value={ap[g]?.[side]} width={80} placeholder={side === 'close' ? 'same' : 'row $'} onChange={v => setPrice(g, side, v)} /></td>)}</tr>)}
+          </tbody></table></div>
+          <div className="sf-note">Age is the cow's age at calving in the plan year — a heifer born {sfAgeRefYear(d.startMonth, breeders[0]?.calvingMonth) - 2} calving in {sfAgeRefYear(d.startMonth, breeders[0]?.calvingMonth)} is a bred heifer. Year open counts the cows in each breeding row's RS herds on the plan's first day, scaled to the plan's opening head. Year close ages everyone a year; deaths, culls and opens come out of each age group in proportion, and bred heifers moving up arrive as bred heifers. A blank close price uses the open price; a blank open price, or an unknown age, uses the row's $/hd from Setup.</div>
+          {pulled.some(c => c.ageSources?.unknown) && <div className="sf-note" style={{ color: 'var(--hay)' }}>No age for: {pulled.filter(c => c.ageSources?.unknown).map(c => `${c.name} ${c.ageSources.unknown} hd`).join(' · ')}. Add dates of birth in RS, or turn on the VID fallback.</div>}
+        </>}
+      </div>}
       {divs.map(dv => {
         const v = mine ? { ...dv, ...dv.my, otherIncome: dv.otherIncome, directCosts: dv.costs + dv.my.oppInterest } : dv;
         const list = d.classes.filter(c => c.division === dv.name);
@@ -6472,7 +6579,18 @@ function SfEcon({ plan, res }) {
             <div className="sf-h">{dv.name}</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'minmax(420px, 1.4fr) minmax(300px, 1fr)', gap: '16px' }}>
               <div className="table-wrap"><table className="sf-table"><thead><tr><th>Valuation</th><th style={{ textAlign: 'right' }}>$/hd</th><th style={{ textAlign: 'right' }}>Open #</th><th style={{ textAlign: 'right' }}>Open $</th><th style={{ textAlign: 'right' }}>Close #</th><th style={{ textAlign: 'right' }}>Close $</th></tr></thead><tbody>
-                {list.map(c => { const r = res.classes[c.id], sh = mine ? sfShare(c) : 1; return <tr key={c.id}><td>{c.name}{mine && sh !== 1 ? <span className="sf-calc"> · {c.sharePct}%</span> : ''}</td><td className="n">{c.value ? sf$(c.value) : '—'}{sfHas(c.closeValue) && c.closeValue !== c.value ? ` → ${sf$(c.closeValue)}` : ''}</td><td className="n">{sf0(r.open * sh)}</td><td className="n">{sf$(r.openValue * sh)}</td><td className="n">{sf0(r.close * sh)}</td><td className="n">{sf$(r.closeValue * sh)}</td></tr>; })}
+                {list.map(c => { const r = res.classes[c.id], sh = mine ? sfShare(c) : 1;
+                  const rowOpen = sfNum(c.value), rowClose = sfHas(c.closeValue) ? sfNum(c.closeValue) : rowOpen;
+                  const pr = (g, side) => side === 'close' && sfHas(ap[g]?.close) ? sfNum(ap[g].close) : sfHas(ap[g]?.open) ? sfNum(ap[g].open) : (side === 'close' ? rowClose : rowOpen);
+                  const lines = r.ageOpen ? [...SF_AGE_GROUPS.map(([g, l]) => [g, l]), ['unknown', 'Age unknown']].filter(([g]) => r.ageOpen[g] > 0.05 || r.ageClose[g] > 0.05) : [];
+                  return <React.Fragment key={c.id}>
+                    <tr className={lines.length ? 'sub' : ''}><td>{c.name}{mine && sh !== 1 ? <span className="sf-calc"> · {c.sharePct}%</span> : ''}</td><td className="n">{r.ageValued ? <span className="sf-calc">by age</span> : <>{c.value ? sf$(c.value) : '—'}{sfHas(c.closeValue) && c.closeValue !== c.value ? ` → ${sf$(c.closeValue)}` : ''}</>}</td><td className="n">{sf0(r.open * sh)}</td><td className="n">{sf$(r.openValue * sh)}</td><td className="n">{sf0(r.close * sh)}</td><td className="n">{sf$(r.closeValue * sh)}</td></tr>
+                    {lines.map(([g, l]) => { const po = g === 'unknown' ? rowOpen : pr(g, 'open'), pc = g === 'unknown' ? rowClose : pr(g, 'close'); return <tr key={g}>
+                      <td style={{ paddingLeft: '28px', color: 'var(--ash)' }}>{l}</td>
+                      <td className="n sf-calc">{r.ageValued ? <>{sf$(po)}{pc !== po ? ` → ${sf$(pc)}` : ''}</> : ''}</td>
+                      <td className="n">{sf0(r.ageOpen[g] * sh)}</td><td className="n sf-calc">{r.ageValued ? sf$(r.ageOpen[g] * po * sh) : ''}</td>
+                      <td className="n">{sf0(r.ageClose[g] * sh)}</td><td className="n sf-calc">{r.ageValued ? sf$(r.ageClose[g] * pc * sh) : ''}</td></tr>; })}
+                  </React.Fragment>; })}
                 <tr className="tot"><td>Total</td><td></td><td></td><td className="n">{sf$(v.openValue)}</td><td></td><td className="n">{sf$(v.closeValue)}</td></tr>
               </tbody></table></div>
               <div className="table-wrap"><table className="sf-table"><tbody>
